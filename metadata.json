@@ -1,0 +1,6 @@
+{
+  "name": "StudyArena",
+  "description": "Trò chơi ôn tập trắc nghiệm Đánh Boss, Thẻ ghi nhớ Flashcard và Sổ tay câu sai dành cho sinh viên.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
