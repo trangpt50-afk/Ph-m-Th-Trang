@@ -249,19 +249,98 @@ export interface ParseResult {
   errors: ParsedLineError[];
 }
 
-function resolveCorrectIndex(rawAnswer: string, options: [string, string, string, string]): 0 | 1 | 2 | 3 | null {
-  const normalized = rawAnswer.trim().toUpperCase();
+const OPTION_LETTERS = ['A', 'B', 'C', 'D'] as const;
+
+function defaultExplanation(options: [string, string, string, string], correctIndex: 0 | 1 | 2 | 3): string {
+  return `Đáp án chính xác là ${OPTION_LETTERS[correctIndex]}. ${options[correctIndex]}`;
+}
+
+function defaultHint(): string {
+  return 'Đọc kỹ từ khóa trọng tâm trong câu hỏi và loại trừ các phương án sai lệch bản chất.';
+}
+
+function resolveCorrectIndex(
+  rawAnswer: string,
+  options: [string, string, string, string]
+): 0 | 1 | 2 | 3 | null {
+  const cleaned = rawAnswer.trim().replace(/^[:.\-–\s]+/, '').trim();
+  if (!cleaned) return null;
+
+  const letterMatch = cleaned.match(/^([ABCD])(?:\b|[.)\]:\s])/i);
+  if (letterMatch) {
+    const ch = letterMatch[1].toUpperCase();
+    if (ch === 'A') return 0;
+    if (ch === 'B') return 1;
+    if (ch === 'C') return 2;
+    if (ch === 'D') return 3;
+  }
+
+  const normalized = cleaned.toUpperCase();
   if (normalized === 'A' || normalized === '1') return 0;
   if (normalized === 'B' || normalized === '2') return 1;
   if (normalized === 'C' || normalized === '3') return 2;
   if (normalized === 'D' || normalized === '4') return 3;
 
-  const lower = rawAnswer.trim().toLowerCase();
+  const lower = cleaned.toLowerCase();
   const matchedIdx = options.findIndex((opt) => opt.trim().toLowerCase() === lower);
   if (matchedIdx >= 0 && matchedIdx <= 3) {
     return matchedIdx as 0 | 1 | 2 | 3;
   }
   return null;
+}
+
+function parseSinglePipeLine(
+  line: string,
+  lineNumber: number,
+  idxSuffix: number
+): { question?: Question; error?: ParsedLineError } {
+  const parts = line.split('|').map((p) => p.trim());
+  if (parts.length < 6) {
+    return {
+      error: {
+        lineNumber,
+        raw: line,
+        reason: 'Thiếu cột dữ liệu (cần tối thiểu 6 phần phân cách bởi dấu |).',
+      },
+    };
+  }
+
+  const [questionText, optA, optB, optC, optD, answerRaw, explanationRaw, hintRaw] = parts;
+  if (!questionText || !optA || !optB || !optC || !optD) {
+    return {
+      error: {
+        lineNumber,
+        raw: line,
+        reason: 'Câu hỏi hoặc một trong 4 đáp án A/B/C/D đang bị trống.',
+      },
+    };
+  }
+
+  const options: [string, string, string, string] = [optA, optB, optC, optD];
+  const correctIndex = resolveCorrectIndex(answerRaw ?? '', options);
+  if (correctIndex === null) {
+    return {
+      error: {
+        lineNumber,
+        raw: line,
+        reason: `Đáp án đúng "${answerRaw ?? ''}" không hợp lệ (hãy nhập A, B, C, D hoặc 1-4).`,
+      },
+    };
+  }
+
+  return {
+    question: {
+      id: `custom-${Date.now()}-${idxSuffix}-${Math.random().toString(36).slice(2, 6)}`,
+      question: questionText,
+      options,
+      correctIndex,
+      explanation:
+        explanationRaw && explanationRaw.length > 0
+          ? explanationRaw
+          : defaultExplanation(options, correctIndex),
+      hint: hintRaw && hintRaw.length > 0 ? hintRaw : defaultHint(),
+    },
+  };
 }
 
 export function parsePipeQuestions(rawText: string): ParseResult {
@@ -274,49 +353,252 @@ export function parsePipeQuestions(rawText: string): ParseResult {
   const errors: ParsedLineError[] = [];
 
   lines.forEach((line, index) => {
-    const parts = line.split('|').map((p) => p.trim());
-    if (parts.length < 6) {
-      errors.push({
-        lineNumber: index + 1,
-        raw: line,
-        reason: 'Thiếu cột dữ liệu (cần tối thiểu 6 phần phân cách bởi dấu |).',
-      });
-      return;
+    const res = parseSinglePipeLine(line, index + 1, index);
+    if (res.question) questions.push(res.question);
+    if (res.error) errors.push(res.error);
+  });
+
+  return { questions, errors };
+}
+
+const QUESTION_START_REGEX =
+  /^(?:(?:Câu|Bài|Question|Q)\s*\d+\s*[:.)\-–]*\s*|\d+\s*[.)]\s+)/i;
+
+const ANSWER_LINE_REGEX =
+  /^(?:Đáp\s*án(?:\s*(?:đúng|chuẩn|t|chính\s*xác))?|ĐA|Answer|Key|Chọn)\s*[:.\-–]*\s*(.*)$/i;
+
+const EXPLANATION_LINE_REGEX =
+  /^(?:Giải\s*thích|Lời\s*giải|Hướng\s*dẫn|HD|Explanation)\s*[:.\-–]+\s*(.+)$/i;
+
+const HINT_LINE_REGEX = /^(?:Gợi\s*ý|Hint)\s*[:.\-–]+\s*(.+)$/i;
+
+function parseNaturalBlock(
+  blockLines: { text: string; lineNumber: number }[],
+  blockIndex: number
+): { question?: Question; error?: ParsedLineError } {
+  const startLine = blockLines[0].lineNumber;
+  const rawBlock = blockLines.map((b) => b.text).join('\n');
+
+  let answerRaw = '';
+  let hasAnswerMarker = false;
+  let explanationText = '';
+  let hintText = '';
+
+  const bodyLines: string[] = [];
+
+  for (const item of blockLines) {
+    const line = item.text.trim();
+    if (!line) continue;
+
+    const expMatch = line.match(EXPLANATION_LINE_REGEX);
+    if (expMatch) {
+      explanationText = expMatch[1].trim();
+      continue;
     }
 
-    const [questionText, optA, optB, optC, optD, answerRaw, explanationRaw, hintRaw] = parts;
-    if (!questionText || !optA || !optB || !optC || !optD) {
-      errors.push({
-        lineNumber: index + 1,
-        raw: line,
-        reason: 'Câu hỏi hoặc một trong 4 đáp án A/B/C/D đang bị trống.',
-      });
-      return;
+    const hintMatch = line.match(HINT_LINE_REGEX);
+    if (hintMatch) {
+      hintText = hintMatch[1].trim();
+      continue;
     }
 
-    const options: [string, string, string, string] = [optA, optB, optC, optD];
-    const correctIndex = resolveCorrectIndex(answerRaw ?? '', options);
-    if (correctIndex === null) {
-      errors.push({
-        lineNumber: index + 1,
-        raw: line,
-        reason: `Đáp án đúng "${answerRaw ?? ''}" không hợp lệ (hãy nhập A, B, C, D hoặc 1-4).`,
-      });
-      return;
+    // Check if an answer marker is on this line (or appended at the end of an option line)
+    const ansMatch = line.match(ANSWER_LINE_REGEX);
+    if (ansMatch) {
+      hasAnswerMarker = true;
+      answerRaw = ansMatch[1].trim();
+      continue;
     }
 
-    questions.push({
-      id: `custom-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
+    // Handle inline "Đáp án: A" or "Đáp án đúng: B" at the end of a single-line block
+    const inlineAnsMatch = line.match(
+      /\s+(?:Đáp\s*án(?:\s*(?:đúng|chuẩn|t|chính\s*xác))?|ĐA|Answer|Key)\s*[:.\-–]*\s*([ABCD])(?:\s|$|[.)])/i
+    );
+    if (inlineAnsMatch && inlineAnsMatch.index !== undefined) {
+      hasAnswerMarker = true;
+      answerRaw = inlineAnsMatch[1].trim();
+      const beforeAns = line.slice(0, inlineAnsMatch.index).trim();
+      if (beforeAns) bodyLines.push(beforeAns);
+      continue;
+    }
+
+    bodyLines.push(line);
+  }
+
+  // Reconstruct normalized single text from bodyLines while preserving line context
+  const joinedBody = bodyLines.join('\n').replace(QUESTION_START_REGEX, '').trim();
+
+  // Extract options A., B., C., D. (or A), B), C), D)) either multi-line or inline
+  const optionMarkerRegex = /(?:^|\n|\s{1,})([ABCD])\s*[.)]\s+/g;
+  const matches: { letter: string; markerStart: number; contentStart: number }[] = [];
+
+  let match: RegExpExecArray | null;
+  while ((match = optionMarkerRegex.exec(joinedBody)) !== null) {
+    const letter = match[1].toUpperCase();
+    const fullMatch = match[0];
+    const letterOffset = fullMatch.search(/[ABCD]/i);
+    const markerStart = match.index + Math.max(0, letterOffset);
+    const contentStart = match.index + fullMatch.length;
+    matches.push({ letter, markerStart, contentStart });
+  }
+
+  // Pick the first sequential A -> B -> C -> D chain
+  const expected = ['A', 'B', 'C', 'D'];
+  const selectedMatches: typeof matches = [];
+  let targetIdx = 0;
+  for (const m of matches) {
+    if (m.letter === expected[targetIdx]) {
+      selectedMatches.push(m);
+      targetIdx++;
+      if (targetIdx === 4) break;
+    }
+  }
+
+  if (selectedMatches.length < 4) {
+    return {
+      error: {
+        lineNumber: startLine,
+        raw: blockLines[0].text,
+        reason: `Không tìm đủ 4 đáp án A, B, C, D (mới nhận diện ${selectedMatches.length}/4 lựa chọn).`,
+      },
+    };
+  }
+
+  const questionText = joinedBody
+    .slice(0, selectedMatches[0].markerStart)
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!questionText) {
+    return {
+      error: {
+        lineNumber: startLine,
+        raw: rawBlock.slice(0, 80),
+        reason: 'Nội dung câu hỏi bị trống.',
+      },
+    };
+  }
+
+  const optA = joinedBody
+    .slice(selectedMatches[0].contentStart, selectedMatches[1].markerStart)
+    .replace(/\s+/g, ' ')
+    .trim();
+  const optB = joinedBody
+    .slice(selectedMatches[1].contentStart, selectedMatches[2].markerStart)
+    .replace(/\s+/g, ' ')
+    .trim();
+  const optC = joinedBody
+    .slice(selectedMatches[2].contentStart, selectedMatches[3].markerStart)
+    .replace(/\s+/g, ' ')
+    .trim();
+  const optD = joinedBody
+    .slice(selectedMatches[3].contentStart)
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!optA || !optB || !optC || !optD) {
+    return {
+      error: {
+        lineNumber: startLine,
+        raw: blockLines[0].text,
+        reason: 'Một trong 4 đáp án A, B, C, D bị trống.',
+      },
+    };
+  }
+
+  const options: [string, string, string, string] = [optA, optB, optC, optD];
+
+  if (!hasAnswerMarker) {
+    return {
+      error: {
+        lineNumber: startLine,
+        raw: blockLines[0].text,
+        reason: 'Thiếu dòng "Đáp án: A/B/C/D" ở cuối câu hỏi.',
+      },
+    };
+  }
+
+  const correctIndex = resolveCorrectIndex(answerRaw, options);
+  if (correctIndex === null) {
+    return {
+      error: {
+        lineNumber: startLine,
+        raw: blockLines[0].text,
+        reason: answerRaw
+          ? `Giá trị đáp án "${answerRaw}" không hợp lệ (hãy ghi A, B, C hoặc D).`
+          : 'Dòng "Đáp án:" đang để trống, vui lòng điền A, B, C hoặc D.',
+      },
+    };
+  }
+
+  return {
+    question: {
+      id: `doc-${Date.now()}-${blockIndex}-${Math.random().toString(36).slice(2, 6)}`,
       question: questionText,
       options,
       correctIndex,
-      explanation:
-        explanationRaw && explanationRaw.length > 0
-          ? explanationRaw
-          : `Đáp án chính xác là ${options[correctIndex]}.`,
-      hint: hintRaw && hintRaw.length > 0 ? hintRaw : undefined,
-    });
-  });
+      explanation: explanationText || defaultExplanation(options, correctIndex),
+      hint: hintText || defaultHint(),
+    },
+  };
+}
+
+/**
+ * Smart Text Parser supporting BOTH:
+ * 1) Pipe-delimited lines (`Question | A | B | C | D | Correct | Explanation? | Hint?`)
+ * 2) Natural Word/PDF exam format (`Câu 1. ... A. ... B. ... C. ... D. ... Đáp án: A`)
+ */
+export function parseSmartQuestions(rawText: string): ParseResult {
+  const rawLines = rawText.split(/\r?\n/);
+  const questions: Question[] = [];
+  const errors: ParsedLineError[] = [];
+
+  let currentBlock: { text: string; lineNumber: number }[] = [];
+  let blockCounter = 0;
+
+  const flushNaturalBlock = () => {
+    if (currentBlock.length === 0) return;
+    const res = parseNaturalBlock(currentBlock, blockCounter++);
+    if (res.question) questions.push(res.question);
+    if (res.error) errors.push(res.error);
+    currentBlock = [];
+  };
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const lineNumber = i + 1;
+    const trimmed = rawLines[i].trim();
+
+    if (!trimmed || trimmed.startsWith('#')) {
+      continue;
+    }
+
+    // Check Format 1 (pipe-separated line with at least 4 pipes)
+    const pipeCount = (trimmed.match(/\|/g) ?? []).length;
+    if (pipeCount >= 4) {
+      flushNaturalBlock();
+      const res = parseSinglePipeLine(trimmed, lineNumber, blockCounter++);
+      if (res.question) questions.push(res.question);
+      if (res.error) errors.push(res.error);
+      continue;
+    }
+
+    // Check Format 2: Start of a new question block
+    if (QUESTION_START_REGEX.test(trimmed)) {
+      flushNaturalBlock();
+      currentBlock.push({ text: trimmed, lineNumber });
+      continue;
+    }
+
+    // Otherwise append to current natural block if started, or start implicitly if it looks like content
+    if (currentBlock.length > 0) {
+      currentBlock.push({ text: trimmed, lineNumber });
+    } else {
+      // Allow Format 2 block even if first question omitted "Câu 1."
+      currentBlock.push({ text: trimmed, lineNumber });
+    }
+  }
+
+  flushNaturalBlock();
 
   return { questions, errors };
 }
@@ -368,15 +650,15 @@ export function parseJsonDeck(jsonText: string): {
         };
       }
 
+      const typedOpts = opts as [string, string, string, string];
       questions.push({
         id: `json-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
         question: qText,
-        options: opts as [string, string, string, string],
+        options: typedOpts,
         correctIndex,
         explanation:
-          String(item.explanation ?? '').trim() ||
-          `Đáp án chính xác là ${opts[correctIndex]}.`,
-        hint: item.hint ? String(item.hint).trim() : undefined,
+          String(item.explanation ?? '').trim() || defaultExplanation(typedOpts, correctIndex),
+        hint: item.hint ? String(item.hint).trim() : defaultHint(),
       });
     }
 

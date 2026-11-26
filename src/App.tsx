@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { Loader2 } from 'lucide-react';
+import { AuthGate } from './components/AuthGate';
 import { BattleSummary } from './components/BattleSummary';
 import { BossBattle } from './components/BossBattle';
 import { DeckImporter } from './components/DeckImporter';
@@ -6,7 +9,14 @@ import { FlashcardMode } from './components/FlashcardMode';
 import { HomeHub } from './components/HomeHub';
 import { MistakeVault } from './components/MistakeVault';
 import { TopNav } from './components/TopNav';
+import {
+  AuthUser,
+  getNormalizedAllowedDomains,
+  isEmailAllowed,
+  mapFirebaseUser,
+} from './config/auth';
 import { BUILTIN_OOP_DECK } from './data/defaultDecks';
+import { auth, syncUserProfile } from './firebase';
 import {
   BattleResult,
   GameView,
@@ -51,6 +61,10 @@ function loadMuted(): boolean {
 }
 
 export default function App() {
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const [customDecks, setCustomDecks] = useState<QuestionDeck[]>(loadCustomDecks);
   const [mistakes, setMistakes] = useState<MistakeEntry[]>(loadMistakes);
   const [muted, setMuted] = useState<boolean>(loadMuted);
@@ -72,6 +86,40 @@ export default function App() {
     () => allDecks.find((d) => d.id === activeDeckId) ?? BUILTIN_OOP_DECK,
     [activeDeckId, allDecks]
   );
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) {
+        setAuthUser(null);
+        setAuthReady(true);
+        return;
+      }
+
+      const email = fbUser.email ?? '';
+      if (!isEmailAllowed(email)) {
+        const allowedList = getNormalizedAllowedDomains().join(', ');
+        setAuthError(
+          `Truy cập bị từ chối: Tài khoản ${email} không thuộc các đuôi email được phép (${allowedList}).`
+        );
+        await signOut(auth);
+        setAuthUser(null);
+        setAuthReady(true);
+        return;
+      }
+
+      const mapped = mapFirebaseUser(fbUser);
+      setAuthUser(mapped);
+      setAuthError(null);
+      setAuthReady(true);
+
+      // Sync verified user profile to Firestore in the background
+      syncUserProfile(fbUser).catch((err) => {
+        console.error('Failed to sync profile to Firestore:', err);
+      });
+    });
+
+    return () => unsubscribe();
+  }, []);
 
   useEffect(() => {
     soundEngine.setMuted(muted);
@@ -97,6 +145,15 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [mistakes]);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await signOut(auth);
+    } finally {
+      setAuthUser(null);
+      setCurrentView('home');
+    }
+  }, []);
 
   const buildMistakeDeck = useCallback((): QuestionDeck => {
     return {
@@ -200,14 +257,31 @@ export default function App() {
     setCurrentView(view);
   };
 
+  if (!authReady) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#0B1120] text-[#F1F5F9]">
+        <Loader2 className="h-7 w-7 animate-spin text-sky-400" />
+        <p className="text-xs font-medium text-slate-400">
+          Đang kiểm tra phiên đăng nhập...
+        </p>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return <AuthGate externalError={authError} />;
+  }
+
   return (
     <div className="min-h-screen flex flex-col bg-[#0B1120] text-[#F1F5F9]">
       <TopNav
+        user={authUser}
         currentView={currentView}
         onNavigate={handleNavigate}
         mistakeCount={mistakes.length}
         muted={muted}
         onToggleMute={handleToggleMute}
+        onLogout={() => void handleLogout()}
       />
 
       <div className="flex-1">
